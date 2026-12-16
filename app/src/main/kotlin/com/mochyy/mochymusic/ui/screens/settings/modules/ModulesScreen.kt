@@ -156,7 +156,7 @@ fun ModulesScreen(navController: NavController, viewModel: ModulesViewModel = hi
                         .clickable {
                             overlay.showFindModulesSheet(
                                 viewModel = viewModel,
-                                onOpenStore = { navController.navigate(ModuleBrowserRoute) },
+                                onOpenStore = if (com.mochyy.mochymusic.modules.browser.ModuleFeed.FeedUrl.isNotBlank()) ({ navController.navigate(ModuleBrowserRoute) }) else null,
                             ) { id -> navController.navigate(moduleRoute(id)) }
                         }
                         .padding(horizontal = 18.dp, vertical = 10.dp),
