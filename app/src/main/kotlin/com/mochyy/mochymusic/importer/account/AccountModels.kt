@@ -228,7 +228,8 @@ class CapturedCredentials {
             name = json.string("name") ?: return null,
             hash = json.string("hash") ?: return null,
             variables = json["variables"].obj() ?: JsonObject(emptyMap()),
-            url = json.string("url")?.takeIf { it.startsWith("https://") } ?: return null,
+            // the session token is sent to this url, so only spotify's own https hosts are trusted
+            url = json.string("url")?.takeIf(::isSpotifyApiUrl) ?: return null,
             post = (json["post"] as? JsonPrimitive)?.booleanOrNull ?: false,
             guessed = (json["guessed"] as? JsonPrimitive)?.booleanOrNull ?: false,
         )
@@ -316,6 +317,15 @@ class CapturedCredentials {
     private companion object {
         const val MAX_TOKENS = 24
     }
+}
+
+// true only for https urls on spotify.com or a subdomain of it, on the normal port, so "spotify.com.evil.com" never passes
+internal fun isSpotifyApiUrl(url: String): Boolean {
+    val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+    if (uri.scheme?.lowercase() != "https") return false
+    if (uri.port != -1 && uri.port != 443) return false
+    val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+    return host == "spotify.com" || host.endsWith(".spotify.com")
 }
 
 // turns captured credentials into a library once they belong to a signed-in account
