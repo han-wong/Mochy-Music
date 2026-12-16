@@ -290,7 +290,7 @@ class MainActivity : ComponentActivity() {
     lateinit var sharedPlaylists: dagger.Lazy<com.mochyy.mochymusic.social.SharedPlaylists>
 
     @Inject
-    lateinit var essentialPacks: com.mochyy.mochymusic.modules.EssentialPacks
+    lateinit var essentialPacks: dagger.Lazy<com.mochyy.mochymusic.modules.EssentialPacks>
 
     // made only when first used, so a phone with nothing paired never builds it on the way in
     @Inject
@@ -343,9 +343,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // each return to the app binds again, release the connection it replaces or its listener and poller keep running
+    // rebinding to the same service after a short trip away keeps the queue, listeners and screens intact
     private fun connectTo(binder: MusicBinder) {
         val previous = playerConnection
+        if (previous != null && previous.service === binder.service) {
+            com.mochyy.mochymusic.link.LinkPlayer.connection = previous
+            return
+        }
         playerConnection = PlayerConnection(this, binder, database, lifecycleScope).also {
             // the retry above can land after onStop, so it starts resting if the app is already hidden
             it.isUiVisible.value = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
@@ -382,10 +386,13 @@ class MainActivity : ComponentActivity() {
         if (!isTelevision() && com.mochyy.mochymusic.link.phone.PhoneLinkHost.hasPairedDevices(this)) {
             phoneLink.get().appHidden()
         }
-        // drop every screen's recorded backdrop display list and idle video players while the window is hidden
-        com.mochyy.mochymusic.ui.component.GlassState.discardAll()
-        com.mochyy.mochymusic.ui.player.video.YouTubeVideoSessions.releaseIdle()
-        if (!isChangingConfigurations) (application as? App)?.let { com.mochyy.mochymusic.utils.AppMemory.onWindowHidden(it, it.applicationScope) }
+        if (isChangingConfigurations) {
+            com.mochyy.mochymusic.ui.component.GlassState.discardAll()
+            com.mochyy.mochymusic.ui.player.video.YouTubeVideoSessions.releaseIdle()
+        } else {
+            // the normal memory trim already discards the glass and idle videos
+            (application as? App)?.let { com.mochyy.mochymusic.utils.AppMemory.onWindowHidden(it, it.applicationScope) }
+        }
         unbindService(serviceConnection)
         super.onStop()
     }
@@ -630,31 +637,16 @@ class MainActivity : ComponentActivity() {
                 return@LaunchedEffect
             }
 
-            // pause dynamic theme extraction while the activity is stopped so background track changes don't decode covers or recompose hidden ui
+            // share artwork color extraction through one coalesced repository so song switches decode once
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
                 playerConnection.service.currentMediaMetadata.collectLatest { song ->
-                    if (song?.thumbnailUrl != null) {
-                        withContext(Dispatchers.IO) {
-                            try {
-                                val result = imageLoader.execute(
-                                    ImageRequest.Builder(this@MainActivity)
-                                        .data(song.thumbnailUrl)
-                                        .size(112, 112)
-                                        .allowHardware(false)
-                                        .memoryCachePolicy(CachePolicy.DISABLED)
-                                        .diskCachePolicy(CachePolicy.ENABLED)
-                                        .networkCachePolicy(CachePolicy.ENABLED)
-                                        .crossfade(false)
-                                        .build()
-                                )
-                                themeColorState.value = result.image?.toBitmap()?.extractThemeColor() ?: selectedThemeColor
-                            } catch (e: Exception) {
-
-                                themeColorState.value = selectedThemeColor
-                            }
-                        }
+                    val url = song?.thumbnailUrl
+                    themeColorState.value = if (url != null) {
+                        com.mochyy.mochymusic.ui.theme.ArtworkPaletteRepository
+                            .load(this@MainActivity, url)
+                            ?.themeColor ?: selectedThemeColor
                     } else {
-                        themeColorState.value = selectedThemeColor
+                        selectedThemeColor
                     }
                     themeSettled = true
                 }
@@ -915,7 +907,7 @@ class MainActivity : ComponentActivity() {
                         showModulePackPrompt = false
                         return@LaunchedEffect
                     }
-                    if (essentialPacks.hasAnyPack()) {
+                    if (essentialPacks.get().hasAnyPack()) {
                         dataStore.updateData { prefs ->
                             prefs.toMutablePreferences().apply {
                                 set(com.mochyy.mochymusic.constants.ModulePackPromptedKey, true)
@@ -1561,11 +1553,13 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    LaunchIntroOverlay(
-                        state = launchIntro,
-                        essentialsReady = playerConnection != null && themeSettled && !choosingProfile,
-                        hold = choosingProfile,
-                    )
+                    com.mochyy.mochymusic.ui.utils.OwnScope {
+                        LaunchIntroOverlay(
+                            state = launchIntro,
+                            essentialsReady = playerConnection != null && themeSettled && !choosingProfile,
+                            hold = choosingProfile,
+                        )
+                    }
 
                     com.mochyy.mochymusic.ui.launch.KeepLookStartupArmed()
                     com.mochyy.mochymusic.ui.launch.LookStartupOverlay(plays = lookStartup, hold = choosingProfile)
@@ -1760,6 +1754,7 @@ class MainActivity : ComponentActivity() {
                     is com.mochyy.mochymusic.social.SharedResult.Refused -> com.mochyy.mochymusic.ui.component.TopToaster.error(
                         getString(
                             when (result.code) {
+                                com.mochyy.mochymusic.social.OfficialApp.UnofficialCode -> R.string.socials_unofficial
                                 "playlist_full" -> R.string.playlist_join_full
                                 "invite_expired", "no_such_invite" -> R.string.playlist_join_expired
                                 "signed_out" -> R.string.playlist_join_signed_out
@@ -1891,7 +1886,7 @@ class MainActivity : ComponentActivity() {
 }
 
 val LocalDatabase = staticCompositionLocalOf<MusicDatabase> { error("No database provided") }
-val LocalPlayerConnection = staticCompositionLocalOf<PlayerConnection?> { error("No PlayerConnection provided") }
+val LocalPlayerConnection = androidx.compose.runtime.compositionLocalOf<PlayerConnection?> { error("No PlayerConnection provided") }
 val LocalGlassState = staticCompositionLocalOf<GlassState?> { null }
 
 // true while the app's screens are entirely covered by the fully open player, endless animations wait it out instead of drawing frames nobody can see, only provided around the app's screens
@@ -1921,6 +1916,9 @@ private fun ArtworkColorProvider(
 
 @Composable
 private fun HomeUpdatePrompt(navController: NavHostController) {
+    val context = LocalContext.current
+    val autoCheckEnabled = remember(context) { getAutoUpdateCheckSetting(context) }
+    if (!autoCheckEnabled) return
     val onHome by remember(navController) {
         navController.currentBackStackEntryFlow
             .map { it.destination.route == Screens.Home.route }
@@ -1930,7 +1928,7 @@ private fun HomeUpdatePrompt(navController: NavHostController) {
     val (noticeHidden) = rememberPreference(com.mochyy.mochymusic.constants.HideUpdateNoticeKey, defaultValue = false)
     if (noticeHidden) return
 
-    val updateState by com.mochyy.mochymusic.ui.screens.update.rememberUpdateState()
+    val updateState by com.mochyy.mochymusic.ui.screens.update.rememberUpdateState(deferForLaunch = true)
 
     val (snoozedAt, setSnoozedAt) = rememberPreference(
         com.mochyy.mochymusic.constants.UpdatePromptSnoozedAtKey,
@@ -1955,7 +1953,7 @@ private fun HomeUpdatePrompt(navController: NavHostController) {
         )
     }
 }
-val LocalPlayerAwareWindowInsets = staticCompositionLocalOf<WindowInsets> { error("No WindowInsets provided") }
+val LocalPlayerAwareWindowInsets = androidx.compose.runtime.compositionLocalOf<WindowInsets> { error("No WindowInsets provided") }
 val LocalDownloadUtil = staticCompositionLocalOf<DownloadUtil> { error("No DownloadUtil provided") }
 val LocalSyncUtils = staticCompositionLocalOf<SyncUtils> { error("No SyncUtils provided") }
 val LocalCropAlbumArt = compositionLocalOf { false }
